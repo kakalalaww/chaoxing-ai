@@ -7,8 +7,11 @@ chaoxing.log
 *.log
 
 # local binaries / downloads
-chaoxing.exe
 chaoxing.zip
+
+# bundled WorkBuddy runtime data
+workbuddy/data/
+workbuddy/*.log
 
 # Python
 __pycache__/
@@ -18,3 +21,4 @@ __pycache__/
 _src/
 _courselist.html
 _proxy_test.*
+

@@ -19,6 +19,7 @@ import configparser
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -28,9 +29,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+if getattr(sys, "frozen", False):
+    BASE_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.ini")
 CHAOXING_EXE = os.path.join(BASE_DIR, "chaoxing.exe")
+WORKBUDDY_DIR = os.path.join(BASE_DIR, "workbuddy")
+WORKBUDDY_EXE = os.path.join(WORKBUDDY_DIR, "wb2api.exe")
 
 LISTEN_HOST = "127.0.0.1"
 LISTEN_PORT = 7864
@@ -42,6 +48,8 @@ UPSTREAM_HEALTH = "http://127.0.0.1:7863/healthz"
 
 # Read from config.ini; keep the fallback empty so no key is committed.
 DEFAULT_KEY = ""
+
+_workbuddy_process = None
 
 # Global request spacing and concurrency limit.  This avoids the race in the
 # old AI client where several chapter threads can hit the API at the same time.
@@ -533,33 +541,92 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self._send(status, response_body, content_type)
 
 
-def check_upstream() -> bool:
+def _health() -> tuple[bool, int, str]:
     try:
         with urlopen(UPSTREAM_HEALTH, timeout=5) as response:
             data = json.load(response)
-        healthy = int(data.get("healthy", 0))
-        if healthy <= 0:
-            print("[error] WorkBuddy 反代没有可用账号，请先在面板检查账号状态。")
-            return False
-        print(f"[ok] WorkBuddy 反代可用账号: {healthy}")
-        return True
+        return True, int(data.get("healthy", 0)), ""
     except HTTPError as error:
         try:
             data = json.load(error)
             healthy = int(data.get("healthy", 0))
         except Exception:
             healthy = 0
-        print(
-            f"[error] WorkBuddy 反代不可用 (HTTP {error.code}, healthy={healthy})。"
-            " 请先启动 D:\\workbuddy2api\\wb2api.exe。"
-        )
-        return False
+        return False, healthy, f"HTTP {error.code}"
     except Exception as error:
+        return False, 0, str(error)
+
+
+def _port_open(host: str, port: int) -> bool:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.5)
+            return sock.connect_ex((host, port)) == 0
+    except OSError:
+        return False
+
+
+def stop_workbuddy() -> None:
+    global _workbuddy_process
+    process = _workbuddy_process
+    _workbuddy_process = None
+    if process is None or process.poll() is not None:
+        return
+    print("[warn] 正在停止内置 WorkBuddy2API ...", flush=True)
+    process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def ensure_upstream() -> bool:
+    """Use an already-running WorkBuddy, or start the bundled wb2api.exe."""
+    global _workbuddy_process
+
+    ok, healthy, error = _health()
+    if ok and healthy > 0:
+        print(f"[ok] WorkBuddy 反代可用账号: {healthy}")
+        return True
+
+    if _port_open("127.0.0.1", 7863):
         print(
-            f"[error] 连接 WorkBuddy 反代失败: {error}。"
-            " 请先启动 D:\\workbuddy2api\\wb2api.exe。"
+            "[error] 127.0.0.1:7863 已被占用，但 WorkBuddy 反代不可用"
+            f"（{error or 'healthy=0'}）。请先停止旧服务或修复账号状态。"
         )
         return False
+
+    if not os.path.isfile(WORKBUDDY_EXE):
+        print(f"[error] 未找到内置 WorkBuddy 程序: {WORKBUDDY_EXE}")
+        return False
+
+    print("[ok] 未检测到外部 WorkBuddy，正在启动仓库内置 WorkBuddy2API ...")
+    try:
+        _workbuddy_process = subprocess.Popen([WORKBUDDY_EXE], cwd=WORKBUDDY_DIR)
+    except Exception as exc:
+        print(f"[error] 启动内置 WorkBuddy 失败: {exc}")
+        _workbuddy_process = None
+        return False
+
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        if _workbuddy_process.poll() is not None:
+            print("[error] 内置 WorkBuddy 启动后立即退出，请检查 workbuddy/config.json 和 auths/。")
+            _workbuddy_process = None
+            return False
+        ok, healthy, error = _health()
+        if ok and healthy > 0:
+            print(f"[ok] 内置 WorkBuddy 可用账号: {healthy}")
+            return True
+        time.sleep(0.5)
+
+    print(f"[error] 内置 WorkBuddy 启动超时（{error or 'unknown'}）。")
+    stop_workbuddy()
+    return False
 
 
 def start_server() -> ThreadingHTTPServer:
@@ -577,7 +644,7 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    if not check_upstream():
+    if not ensure_upstream():
         return 1
 
     try:
@@ -585,6 +652,7 @@ def main() -> int:
     except OSError as error:
         print(f"[error] 无法监听 {LISTEN_HOST}:{LISTEN_PORT}: {error}")
         print("        请先关闭占用该端口的程序，或检查是否已经启动过一个 run_ai.py。")
+        stop_workbuddy()
         return 1
 
     print(f"[ok] 本地 AI 答题代理: http://{LISTEN_HOST}:{LISTEN_PORT}/v1")
@@ -599,6 +667,7 @@ def main() -> int:
         finally:
             server.shutdown()
             server.server_close()
+            stop_workbuddy()
         return 0
 
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -608,6 +677,7 @@ def main() -> int:
         print(f"[error] 找不到 {CHAOXING_EXE}")
         server.shutdown()
         server.server_close()
+        stop_workbuddy()
         return 1
 
     print("[ok] 启动 chaoxing.exe -c config.ini")
@@ -630,6 +700,7 @@ def main() -> int:
     finally:
         server.shutdown()
         server.server_close()
+        stop_workbuddy()
 
     print(f"[ok] chaoxing.exe 已退出，代码: {exit_code}")
     return exit_code

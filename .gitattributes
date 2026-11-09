@@ -5,3 +5,5 @@
 *.ini text eol=crlf
 *.py text eol=lf
 *.md text eol=lf
+
+*.exe binary
