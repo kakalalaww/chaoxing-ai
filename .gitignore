@@ -1,0 +1,20 @@
+# local secrets / runtime files
+config.ini
+cookies.txt
+cache.json
+cache.json.*
+chaoxing.log
+*.log
+
+# local binaries / downloads
+chaoxing.exe
+chaoxing.zip
+
+# Python
+__pycache__/
+*.pyc
+
+# scratch files
+_src/
+_courselist.html
+_proxy_test.*
