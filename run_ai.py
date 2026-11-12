@@ -158,7 +158,13 @@ def unique_option_text(index: int, options: list[str]) -> str:
     if not target:
         return target
 
-    full_options = [text_of(option).strip() for option in options]
+    full_options = []
+    for i, option in enumerate(options):
+        raw = text_of(option).strip()
+        if re.match(r"^[A-Za-z]\s", raw):
+            full_options.append(raw)
+        else:
+            full_options.append(f"{option_letter(i)} {raw}")
     others = [option for i, option in enumerate(full_options) if i != index]
 
     lengths = list(range(4, len(target) + 1)) + [3, 2, 1]
@@ -167,17 +173,18 @@ def unique_option_text(index: int, options: list[str]) -> str:
             continue
         for start in range(0, len(target) - length + 1):
             candidate = target[start:start + length]
-            if len(candidate) > 1 and re.match(r"[A-Za-z]", candidate):
-                continue
-            cleaned = _old_clean(candidate)
+            # A leading letter is stripped by the old clean_res.  Prefix '!'
+            # (not a cut character) so clean_res removes only the '!'.
+            answer_candidate = ("!" + candidate) if re.match(r"[A-Za-z]", candidate) else candidate
+            cleaned = _old_clean(answer_candidate)
             if not cleaned:
                 continue
             if any(_old_is_subsequence(cleaned, other) for other in others):
                 continue
             if _old_is_subsequence(cleaned, full_options[index]):
-                return cleaned
+                return answer_candidate
 
-    return _old_clean(target) or target
+    return ("!" + target) if re.match(r"[A-Za-z]", target) else target
 
 
 def option_answer_text(index: int, options: list[str]) -> str:
@@ -186,13 +193,21 @@ def option_answer_text(index: int, options: list[str]) -> str:
     return ""
 
 
-def split_answer_items(value) -> list[str]:
+def split_answer_items(value, options: list[str] | None = None) -> list[str]:
     text = text_of(value).strip()
     if not text:
         return []
-    # "AC", "A,C", "A、C", "A C" -> individual letters
+    # "AC", "A,C", "A、C", "A C" -> individual letters.
+    # Do not split ordinary words such as "Transformer" or "CNN"; otherwise
+    # the first valid letter would be treated as an option letter.
     if re.fullmatch(r"[A-Za-z](?:\s*[,，、;；/|]?\s*[A-Za-z])*", text):
-        return [c.upper() for c in text if c.isalpha()]
+        letters = [c.upper() for c in text if c.isalpha()]
+        if options:
+            valid = {option_letter(i) for i in range(len(options))}
+        else:
+            valid = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        if len(letters) <= 6 and all(c in valid for c in letters):
+            return letters
     return [text]
 
 
@@ -325,7 +340,7 @@ def normalize_quiz_response(data: dict, quiz_type: str, options: list[str]) -> d
     if quiz_type == "single":
         letter = None
         for item in answer:
-            for part in split_answer_items(item):
+            for part in split_answer_items(item, options):
                 letter = to_letter(part, options)
                 if letter:
                     break
@@ -345,7 +360,7 @@ def normalize_quiz_response(data: dict, quiz_type: str, options: list[str]) -> d
     elif quiz_type == "multiple":
         letters = []
         for item in answer:
-            for part in split_answer_items(item):
+            for part in split_answer_items(item, options):
                 letter = to_letter(part, options)
                 if letter and letter not in letters:
                     letters.append(letter)
